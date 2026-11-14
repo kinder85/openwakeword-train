@@ -12,3 +12,23 @@ trainer_settings.json
 
 __pycache__/
 *.pyc
+
+# Secrets, réglages privés et sauvegardes locales
+.env
+.env.*
+*.pem
+*.key
+backups/
+
+# Captures, corpus et exports personnels : sources de l'outil uniquement
+capture/
+openwakeword/
+openwakeword_features/
+*.onnx
+*.tflite
+*.npy
+*.npz
+*.wav
+*.mp3
+*.log
+docs/preuves-tflite/

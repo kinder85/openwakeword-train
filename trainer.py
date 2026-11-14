@@ -20,6 +20,7 @@ import json
 import os
 import random
 import re
+import tempfile
 import wave
 
 import numpy as np
@@ -950,91 +951,21 @@ class WakeClassifier:
 # ---------------------------------------------------------------- export tflite
 def export_tflite(onnx_path, calibration_X, out_path, model_name,
                   quant_type="per-tensor", log_cb=None, with_int8=True):
-    """Convertit le .onnx exporté en .tflite (int8 + float32).
+    """Convertit et valide sur les fenêtres réelles avant publication.
 
-    Destiné à Home Assistant / ESPHome / ESP32 (leur runtime tflite), pas au
-    runtime openwakeword (qui reste en onnx). Utilise onnx2tf (backend
-    tf_converter) avec calibration sur les embeddings d'entraînement.
-
-    - `calibration_X` : (N, 16, 96) float32 — embeddings utilisés pour la
-      quantisation int8 (le plus représentatif du runtime).
-    - `keep_shape_absolutely_input_names=['input']` : préserve le layout
-      [1,16,96] (sans ça onnx2tf transpose en [1,96,16] et casse la compat).
-    - Deux fichiers produits dans le dossier de `out_path` :
-        * `<name>.tflite`          — int8 full (ESP32/ESPHome, léger) ;
-        * `<name>_float32.tflite`  — float32 (Home Assistant, fidélité max).
-
-    Nécessite tensorflow + onnx2tf + tf-keras (deps optionnelles, cf.
-    requirements-train.txt). Renvoie True si au moins le .tflite int8 a été
-    écrit.
+    Le JSON frère doit déjà contenir threshold. Échec explicite si une variante
+    manque, diverge ou inverse une décision int8. Les noms restent inchangés.
     """
-    def log(msg):
-        if log_cb:
-            log_cb(msg)
-
-    try:
-        import onnx2tf
-    except ImportError:
-        log("⚠ export .tflite ignoré : onnx2tf absent — installe "
-            "`pip install onnx2tf[tensorflow] tf-keras` pour le format tflite.")
-        return False
-
-    import tempfile
-    import shutil
-    import numpy as np
-
-    calib = np.asarray(calibration_X, dtype=np.float32)
-    if calib.ndim == 3:
-        # calibration sur TOUT le batch (la plage int8 doit couvrir la variété
-        # des embeddings) — la limite batch=1 ne concerne que le modèle de sortie
-        calib = calib[:64]
-
-    with tempfile.TemporaryDirectory() as tmp:
-        calib_path = os.path.join(tmp, "calib.npy")
-        np.save(calib_path, calib)
-        out_folder = os.path.join(tmp, "conv_out")
-        os.makedirs(out_folder, exist_ok=True)
-
-        log("Conversion .tflite (onnx2tf, calibration sur %d embeddings)…"
-            % len(np.asarray(calibration_X)))
-        onnx2tf.convert(
-            input_onnx_file_path=onnx_path,
-            output_folder_path=out_folder,
-            output_integer_quantized_tflite=True,
-            quant_type=quant_type,
-            custom_input_op_name_np_data_path=[["input", calib_path, [0.0], [1.0]]],
-            tflite_backend="tf_converter",
-            keep_shape_absolutely_input_names=["input"],
-            non_verbose=True,
-            verbosity="info",
-        )
-
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        ok = False
-
-        if with_int8:
-            # int8 full : <stem>_full_integer_quant.tflite → <name>.tflite
-            int8_candidates = glob.glob(os.path.join(out_folder, "*_full_integer_quant.tflite"))
-            if int8_candidates:
-                shutil.copyfile(int8_candidates[0], out_path)
-                log("Export .tflite int8 : " + out_path)
-                ok = True
-            else:
-                log("⚠ export .tflite : aucun fichier full_integer_quant produit.")
-        else:
-            log("Export .tflite int8 ignoré (with_int8=False) — on garde le float32.")
-
-        # float32 : <stem>_float32.tflite → <name>_float32.tflite
-        f32_candidates = glob.glob(os.path.join(out_folder, "*_float32.tflite"))
-        if f32_candidates:
-            f32_path = os.path.splitext(out_path)[0] + "_float32.tflite"
-            shutil.copyfile(f32_candidates[0], f32_path)
-            log("Export .tflite float32 : " + f32_path)
-            ok = ok or True
-        else:
-            log("⚠ export .tflite : aucun fichier float32 produit.")
-
-        return ok
+    from onnx_to_tflite import convert
+    expected = os.path.splitext(os.path.basename(onnx_path))[0] + ".tflite"
+    if os.path.basename(out_path) != expected:
+        raise ValueError("out_path doit conserver le nom du modèle : " + expected)
+    ok = convert(onnx_path, os.path.dirname(os.path.abspath(out_path)),
+                 quant_type=quant_type, calibration_X=calibration_X,
+                 with_int8=with_int8, log_cb=log_cb)
+    if not ok:
+        raise RuntimeError("ÉCHEC export .tflite : conversion ou validation refusée")
+    return True
 
 
 # ---------------------------------------------------------------- pipeline
@@ -1178,27 +1109,9 @@ def train_model(phrase, pos_paths, neg_paths, out_name, out_dir="openwakeword",
               groups=groups, wd=wd, patience=patience)
 
     onnx_path = os.path.join(out_dir, out_name + ".onnx")
-    log("Export : " + onnx_path)
-    model.export_onnx(onnx_path, out_name)
-
-    # export .tflite int8/float32 (optionnel, pour HA/ESPHome/ESP32) — même pesée
     tflite_path = os.path.join(out_dir, out_name + ".tflite")
-    if with_tflite:
-        export_tflite(onnx_path, X, tflite_path, out_name, log_cb=log, with_int8=with_int8)
-    else:
-        log("Export .tflite ignoré (option désactivée) — seul le .onnx est produit.")
-
-    # calibration .npy — embeddings d'entraînement (N,16,96) pour la quantisation
-    # int8 : réutilisable par onnx_to_tflite.py --calib pour une conversion
-    # post-création plus fidèle que la calibration synthétique.
-    try:
-        _calib = np.asarray(X[:64], dtype=np.float32)  # même slice que export_tflite
-        _calib_path = os.path.join(out_dir, out_name + ".calib.npy")
-        np.save(_calib_path, _calib)
-        log("Calibration enregistrée : " + _calib_path)
-    except Exception as e:
-        log("⚠ calibration .npy non enregistrée : %s" % e)
-
+    json_path = os.path.join(out_dir, out_name + ".json")
+    calib_path = os.path.join(out_dir, out_name + ".calib.npy")
     meta = {
         # libellé distinct par modèle (une même phrase entraînée deux fois
         # ne doit pas donner deux entrées identiques dans la GUI)
@@ -1208,8 +1121,43 @@ def train_model(phrase, pos_paths, neg_paths, out_name, out_dir="openwakeword",
     }
     if tokens is not None:
         meta["tokens"] = tokens
-    with open(os.path.join(out_dir, out_name + ".json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.makedirs(out_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".train-", dir=out_dir) as staged_dir:
+        staged_onnx = os.path.join(staged_dir, out_name + ".onnx")
+        staged_tflite = os.path.join(staged_dir, out_name + ".tflite")
+        staged_json = os.path.join(staged_dir, out_name + ".json")
+        staged_calib = os.path.join(staged_dir, out_name + ".calib.npy")
+        log("Export : " + onnx_path)
+        model.export_onnx(staged_onnx, out_name)
+        try:
+            _indices = np.linspace(0, len(X) - 1, min(64, len(X)), dtype=int)
+            _calib = np.asarray(X[_indices], dtype=np.float32)
+            np.save(staged_calib, _calib)
+        except Exception as exc:
+            raise RuntimeError("échec explicite de sauvegarde calibration staged : %s" % exc) from exc
+        log("Calibration staged : " + staged_calib)
+        with open(staged_json, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        artifacts = [(staged_onnx, onnx_path), (staged_calib, calib_path),
+                     (staged_json, json_path)]
+        if with_tflite:
+            export_tflite(staged_onnx, X, staged_tflite, out_name,
+                          log_cb=log, with_int8=with_int8)
+            artifacts.extend([
+                (os.path.join(staged_dir, out_name + "_float32.tflite"),
+                 os.path.join(out_dir, out_name + "_float32.tflite")),
+            ])
+            if with_int8:
+                artifacts.append((staged_tflite, tflite_path))
+        else:
+            log("Export .tflite ignoré (option désactivée) — seul le .onnx est produit.")
+        from onnx_to_tflite import publish_artifacts
+        publish_artifacts(artifacts)
+
+    # Les validateurs runtime existants doivent lire les chemins publiés définitifs.
+    onnx_path = os.path.join(out_dir, out_name + ".onnx")
+    tflite_path = os.path.join(out_dir, out_name + ".tflite")
 
     # validation avec le modèle exporté, via onnxruntime (chemin d'inférence réel)
     import onnxruntime as ort

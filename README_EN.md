@@ -4,6 +4,14 @@ Training of **custom openWakeWord wake words**, complete local pipeline,
 **self-contained** (no dependency on the hapcvoice ecosystem) and
 **multilingual** (French + English at least, extensible).
 
+[Documentation française](README.md) · [Licensing and third-party components](THIRD_PARTY_NOTICES.md)
+[Publication scope and exclusions (French)](docs/PUBLICATION-SOURCES.md)
+
+This repository publishes **tool source code**, not personal recordings, trained
+models, calibration data or internal logs. Generate or supply those locally and
+back them up separately. Previously published models may remain accessible in
+Git history; removing them from the current tree does not erase old commits.
+
 ## What it does
 
 1. **Positives**: TTS generation (edge-tts) of the target phrase, several
@@ -33,13 +41,12 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 python -m pip install -r requirements-train.txt
 ```
 
-Without a venv (system install):
-
-```bash
-git clone https://github.com/kinder85/openwakeword-train.git
-cd openwakeword-train
-python -m pip install -r requirements-train.txt
-```
+Use Python **3.10 or later**, subject to binary package availability for your
+platform and Python version. On Windows, activate `.venv\Scripts\activate.bat`
+from cmd or `.venv\Scripts\Activate.ps1` from PowerShell. In Thonny, select the
+virtual environment's interpreter. The GUI needs Tkinter and a display; audio
+capture/playback needs devices supported by PortAudio. Universal platform
+compatibility is not claimed.
 
 **Venv activation**: `source .venv/bin/activate` only lasts for the current
 terminal session → repeat on every new window if you want `python` to point
@@ -47,8 +54,10 @@ at the venv. Alternative without activating: call the venv interpreter
 directly, e.g. `./.venv/bin/python trainer_gui.py` (equivalent and session-
 independent).
 
-On first launch, `first_run_train.py` downloads the missing models (vosk per
-language + official openWakeWord).
+On first launch, `first_run_train.py` attempts to download missing models
+(vosk per language + official openWakeWord). Success depends on network access
+and the APIs of installed versions. Resolve failures before training rather
+than treating them as a ready installation.
 
 ## Usage
 
@@ -65,11 +74,13 @@ openWakeWord), then asks for **real microphone recordings**:
 - 120 s of TV / real-noise ambience (optional, to reject background noise).
 
 These recordings become the **real negatives** and the background-noise
-context for the positives — this is what removes false positives in real use.
+context for the positives — this can reduce false positives, but cannot eliminate
+them or replace evaluation on voices and noise absent from the training data.
 They are requested only once and reused by every training run.
 
 The script then offers to download the **openWakeWord generic negatives**
-(pre-computed ACAV100M features, ~2000 h of varied real audio) — ~800 MB, once.
+(pre-computed ACAV100M features: 200,000 windows, about 71 hours; the ~2000 hours
+refer to the complete upstream corpus) — ~800 MB including validation, once.
 This is by far the strongest lever against false positives: a few hundred
 negatives become ~200,000, with no encoding on your side. You can decline
 (`--no-oww`), skip the prompt (`--oww`), or change the amount (`--oww-rows 100000`).
@@ -96,10 +107,12 @@ Three steps:
 > and the fewer false positives it produces (the official method recommends
 > tens of thousands of samples — here, every sample counts).
 
-A **4th step** lets you convert an existing `.onnx` to `.tflite`
-(int8 + float32) without re-running training: pick the `.onnx` file (and
-optionally a `.npy` of embeddings as calibration), then « Convert to
-.tflite ».
+A **4th step** converts an existing `.onnx` to `.tflite` (int8 + float32)
+without retraining. Place its sibling JSON with `threshold` beside the ONNX,
+then select the ONNX in the GUI. The calibration field accepts another path to
+real `(N,16,96)` embeddings; otherwise the sibling `.calib.npy` is detected.
+The GUI calls the same converter as the CLI: that converter enforces the sibling
+JSON and real calibration requirements before publishing variants.
 
 Two **independent** language settings:
 - **interface language** (UI display: fr/en);
@@ -118,6 +131,11 @@ Settings are remembered in `trainer_settings.json` (local, git-ignored).
 python trainer.py "hey there" --lang en     # train an English wake word
 ```
 
+This command actually starts network synthesis and training, with TFLite export
+enabled by default. Install the optional dependencies first. To produce only
+ONNX, use the GUI checkbox or `train_model(..., with_tflite=False)`; this CLI has
+no `--no-tflite` switch.
+
 ### .onnx → .tflite conversion (post-training)
 
 If you already have a `.onnx` (trained earlier, or received) and want the
@@ -135,9 +153,12 @@ training embeddings as calibration:
 python onnx_to_tflite.py my_wake.onnx --calib embeddings.npy
 ```
 
-Without `--calib`, a random synthetic calibration is used (less faithful).
-Since training, the `<my_wake>.calib.npy` file is **auto-detected** if present
-next to the `.onnx`. Requires the `.tflite` deps (tensorflow + onnx2tf).
+The sibling `<my_wake>.calib.npy` is **auto-detected**. The sibling JSON must
+contain a valid `threshold`. Without real calibration, conversion explicitly
+fails: synthetic fallback data cannot qualify a model. Each variant is compared
+with ONNX on real windows before replacing outputs. See
+[TFLite validation](docs/VALIDATION-TFLITE.md) for tolerances, refusal conditions
+and limits. Optional TFLite dependencies are required.
 
 ## vosk models by language
 
@@ -199,8 +220,14 @@ format:
 python -m pip install "onnx2tf[tensorflow]" tf-keras
 ```
 
-Without these packages, training produces the `.onnx` alone and skips the
-`.tflite` (a message is logged).
+Without these packages, **explicitly disable TFLite production**. Requested but
+unavailable conversion fails rather than claiming partial ONNX success.
+TensorFlow wheel availability depends on your platform and Python version.
+
+**Deployment:** this tool does not install anything into Home Assistant or
+ESPHome. Import the model into the target runtime and configure its name and
+threshold. Passing the TFLite validator does not establish end-to-end Home
+Assistant integration or ESP32 operator/memory compatibility.
 
 ## Structure
 
@@ -208,6 +235,9 @@ Without these packages, training produces the `.onnx` alone and skips the
 trainer.py            full pipeline (generation → embeddings → training → onnx)
 trainer_gui.py        bilingual graphical interface (fr/en)
 onnx_to_tflite.py     .onnx → .tflite conversion (int8 + float32) post-training
+tflite_validation.py dtype, fidelity and decision checks against ONNX
+audit_tflite.py       local audit of models and your own audio (--audio)
+tests/                synthetic validation tests, no personal recordings
 first_run.py          download of missing models (vosk per language + openWakeWord)
 first_run_train.py    first run: packages + models + real recordings + openWakeWord generic negatives + split
 telecharger_negatifs_openwakeword.py  (re)download the generic negatives (ACAV100M) — see docs/NEGATIFS-OPENWAKEWORD.md
@@ -229,3 +259,17 @@ training_runs/        local training data (git-ignored)
 - Adding a language = add an entry in `NEGATIVE_SENTENCES`
   (`trainer.py`), `TEXTE_A_LIRE` (`first_run_train.py`), `VOSK_MODELS`
   (`first_run.py`) and optionally `UI_STRINGS` (`trainer_gui.py`).
+
+## License, privacy and qualification limits
+
+Original contributions are **GPL-3.0-or-later**: see [LICENSE](LICENSE) and
+[COPYRIGHT](COPYRIGHT). Dependencies, downloaded models, voices and datasets
+retain separate terms. In particular, the referenced openWakeWord features are
+**CC-BY-NC-SA-4.0**; the code's GPL does not grant unrestricted redistribution or
+commercial use of those resources. See [third-party notices](THIRD_PARTY_NOTICES.md).
+
+edge-tts sends synthesis text to a remote service. Do not send confidential
+content. Do not attach personal recordings, private models, `.env` or raw logs
+to issues. Back up local data before upgrading. This public synchronization
+does not rerun training, GUI tests or hardware deployment; see
+[qualification limits](docs/VALIDATION-TFLITE.md).

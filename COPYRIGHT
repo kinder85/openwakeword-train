@@ -1,0 +1,14 @@
+openwakeword-train
+
+Copyright (C) 2026 kinder85
+
+Original openwakeword-train contributions are licensed under the GNU General
+Public License, version 3 or (at your option) any later version. See LICENSE.
+
+Third-party components and pre-existing contributions retain their own
+copyright notices and applicable licenses; no ownership of them is asserted
+here. See THIRD_PARTY_NOTICES.md.
+
+Downloaded models, datasets, synthesized voices, personal audio, calibration
+data and trained model outputs are not licensed by this notice and are not
+included in the current source-only publication.
